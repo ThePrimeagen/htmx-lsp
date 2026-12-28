@@ -3,9 +3,9 @@ use crate::tree_sitter_querier::{
 };
 use log::{debug, error};
 use lsp_types::TextDocumentPositionParams;
-use tree_sitter::{Node, Parser, Point};
+use tree_sitter::{Node, Point};
 
-use crate::text_store::get_text_document;
+use crate::text_store::with_document_and_tree;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Position {
@@ -105,23 +105,14 @@ pub fn get_position_from_lsp_completion(
     text_params: TextDocumentPositionParams,
 ) -> Option<Position> {
     error!("get_position_from_lsp_completion");
-    let text = get_text_document(&text_params.text_document.uri)?;
-    error!("get_position_from_lsp_completion: text {}", text);
     let pos = text_params.position;
     error!("get_position_from_lsp_completion: pos {:?}", pos);
-
-    // TODO: Gallons of perf work can be done starting here
-    let mut parser = Parser::new();
-
-    parser
-        .set_language(tree_sitter_html::language())
-        .expect("could not load html grammer");
-
-    let tree = parser.parse(&text, None)?;
-    let root_node = tree.root_node();
     let trigger_point = Point::new(pos.line as usize, pos.character as usize);
 
-    query_position(root_node, text.as_str(), trigger_point)
+    with_document_and_tree(&text_params.text_document.uri, |text, tree| {
+        error!("get_position_from_lsp_completion: text {}", text);
+        query_position(tree.root_node(), text, trigger_point)
+    })?
 }
 
 #[cfg(test)]
@@ -338,5 +329,97 @@ mod tests {
         let matches = query_position(tree.root_node(), text, Point::new(0, 19));
 
         assert_eq!(matches, None);
+    }
+
+    #[test]
+    fn test_query_position_multi_attr_last_capture_and_incomplete_quotes() {
+        // Multiple hx-* attributes before cursor: last capture before trigger_point wins.
+        let text = r#"<div hx-get="/a" hx-target="this" hx-swap="inner"></div>"#;
+        let tree = prepare_tree(text);
+        assert_eq!(
+            query_position(tree.root_node(), text, Point::new(0, 45)),
+            Some(Position::AttributeValue {
+                name: "hx-swap".to_string(),
+                value: "".to_string(),
+            })
+        );
+        // Cursor at/after closing quote of non-empty attribute returns None.
+        assert_eq!(
+            query_position(tree.root_node(), text, Point::new(0, 49)),
+            None
+        );
+
+        // Key-value separator `=` without quote after earlier hx-* attribute returns None.
+        let eq_text = r#"<div hx-get="/a" hx-swap= ></div>"#;
+        let eq_tree = prepare_tree(eq_text);
+        assert_eq!(
+            query_position(eq_tree.root_node(), eq_text, Point::new(0, 25)),
+            None
+        );
+
+        // Incomplete opening quote after earlier hx-* attribute returns the second attr name.
+        let open_text = r#"<div hx-get="/a" hx-swap=" ></div>"#;
+        let open_tree = prepare_tree(open_text);
+        assert_eq!(
+            query_position(open_tree.root_node(), open_text, Point::new(0, 26)),
+            Some(Position::AttributeValue {
+                name: "hx-swap".to_string(),
+                value: "".to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn test_incremental_completion_via_text_store() {
+        use super::get_position_from_lsp_completion;
+        use crate::text_store::{init_text_store, TEXT_STORE};
+        use lsp_types::{
+            Position as LspPosition, TextDocumentIdentifier, TextDocumentPositionParams, Url,
+        };
+
+        init_text_store();
+        let uri_str = "file:///incremental_completion_test.html";
+        let uri = Url::parse(uri_str).expect("valid url");
+
+        let make_params = |line: u32, character: u32| TextDocumentPositionParams {
+            text_document: TextDocumentIdentifier { uri: uri.clone() },
+            position: LspPosition::new(line, character),
+        };
+
+        let store = TEXT_STORE.get().expect("text store initialized");
+        store
+            .lock()
+            .expect("lock")
+            .insert(uri_str.to_string(), r#"<div hx- ></div>"#.to_string());
+        assert_eq!(
+            get_position_from_lsp_completion(make_params(0, 8)),
+            Some(Position::AttributeName("hx-".to_string()))
+        );
+
+        // Incremental edit into empty quoted attribute value.
+        store
+            .lock()
+            .expect("lock")
+            .insert(uri_str.to_string(), r#"<div hx-swap=""></div>"#.to_string());
+        assert_eq!(
+            get_position_from_lsp_completion(make_params(0, 14)),
+            Some(Position::AttributeValue {
+                name: "hx-swap".to_string(),
+                value: "".to_string(),
+            })
+        );
+
+        // Identical-text no-op update preserves cached AST and completion result.
+        store
+            .lock()
+            .expect("lock")
+            .insert(uri_str.to_string(), r#"<div hx-swap=""></div>"#.to_string());
+        assert_eq!(
+            get_position_from_lsp_completion(make_params(0, 14)),
+            Some(Position::AttributeValue {
+                name: "hx-swap".to_string(),
+                value: "".to_string(),
+            })
+        );
     }
 }

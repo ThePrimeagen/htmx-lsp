@@ -1,6 +1,6 @@
 // See: https://tree-sitter.github.io/tree-sitter/using-parsers#query-syntax
 
-use std::collections::HashMap;
+use std::{cell::RefCell, sync::OnceLock};
 
 use log::{debug, error};
 use tree_sitter::{Node, Point, Query, QueryCursor};
@@ -11,63 +11,7 @@ use crate::tree_sitter::Position;
 // at the "=" but no quote, so we shouldn't suggest yet eg <div hx-foo=|>
 const KEY_VALUE_SEPARATOR: &str = "=";
 
-#[derive(Debug)]
-struct CaptureDetails {
-    value: String,
-    end_position: Point,
-}
-
-fn query_props(
-    query_string: &str,
-    node: Node<'_>,
-    source: &str,
-    trigger_point: Point,
-) -> HashMap<String, CaptureDetails> {
-    let query = Query::new(tree_sitter_html::language(), query_string)
-        .unwrap_or_else(|_| panic!("get_position_by_query invalid query {query_string}"));
-    let mut cursor_qry = QueryCursor::new();
-
-    let capture_names = query.capture_names();
-
-    let matches = cursor_qry.matches(&query, node, source.as_bytes());
-
-    // Only consider the captures that are within the range based on the
-    // trigger point (cursor position)
-    matches
-        .into_iter()
-        .flat_map(|m| {
-            m.captures
-                .iter()
-                .filter(|capture| capture.node.start_position() <= trigger_point)
-        })
-        .fold(HashMap::new(), |mut acc, capture| {
-            let key = capture_names[capture.index as usize].to_owned();
-            let value = if let Ok(capture_value) = capture.node.utf8_text(source.as_bytes()) {
-                capture_value.to_owned()
-            } else {
-                error!("query_props capture.node.utf8_text failed {key}");
-                "".to_owned()
-            };
-
-            acc.insert(
-                key,
-                CaptureDetails {
-                    value,
-                    end_position: capture.node.end_position(),
-                },
-            );
-
-            acc
-        })
-}
-
-pub fn query_attr_keys_for_completion(
-    node: Node<'_>,
-    source: &str,
-    trigger_point: Point,
-) -> Option<Position> {
-    // [ ] means match any of the following
-    let query_string = r#"
+const ATTR_KEYS_QUERY_STR: &str = r#"
     (
         [
             (_ 
@@ -92,23 +36,7 @@ pub fn query_attr_keys_for_completion(
         (#match? @attr_name "hx-.*")
     )"#;
 
-    let props = query_props(query_string, node, source, trigger_point);
-    let attr_name = props.get("attr_name")?;
-
-    if props.contains_key("unfinished_tag") {
-        return None;
-    }
-
-    Some(Position::AttributeName(attr_name.value.to_owned()))
-}
-
-pub fn query_attr_values_for_completion(
-    node: Node<'_>,
-    source: &str,
-    trigger_point: Point,
-) -> Option<Position> {
-    // [ ] means match any of the following
-    let query_string = r#"(
+const ATTR_VALUES_QUERY_STR: &str = r#"(
         [
           (ERROR 
             (tag_name) 
@@ -118,7 +46,7 @@ pub fn query_attr_values_for_completion(
           ) @open_quote_error
 
           (_ 
-            (tag_name)
+            (tag_name) 
 
             (attribute 
               (attribute_name) @attr_name
@@ -129,7 +57,7 @@ pub fn query_attr_values_for_completion(
           )
 
           (_
-            (tag_name)
+            (tag_name) 
 
             (attribute 
               (attribute_name) @attr_name
@@ -153,33 +81,201 @@ pub fn query_attr_values_for_completion(
         (#match? @attr_name "hx-.*")
     )"#;
 
-    let props = query_props(query_string, node, source, trigger_point);
+struct AttrKeysQuery {
+    query: Query,
+    attr_name_idx: u32,
+    unfinished_tag_idx: u32,
+}
 
-    let attr_name = props.get("attr_name")?;
+struct AttrValuesQuery {
+    query: Query,
+    attr_name_idx: u32,
+    open_quote_error_idx: u32,
+    empty_attribute_idx: u32,
+    error_char_idx: u32,
+    non_empty_attribute_idx: u32,
+}
+
+#[derive(Default)]
+struct AttrKeyCaptures<'a> {
+    attr_name: Option<Node<'a>>,
+    has_unfinished_tag: bool,
+}
+
+#[derive(Default)]
+struct AttrValueCaptures<'a> {
+    attr_name: Option<Node<'a>>,
+    has_open_quote_error: bool,
+    has_empty_attribute: bool,
+    error_char: Option<Node<'a>>,
+    non_empty_attribute_end: Option<Point>,
+}
+
+static ATTR_KEYS_QUERY: OnceLock<AttrKeysQuery> = OnceLock::new();
+static ATTR_VALUES_QUERY: OnceLock<AttrValuesQuery> = OnceLock::new();
+
+thread_local! {
+    static QUERY_CURSOR: RefCell<QueryCursor> = RefCell::new(QueryCursor::new());
+}
+
+fn attr_keys_query() -> &'static AttrKeysQuery {
+    ATTR_KEYS_QUERY.get_or_init(|| {
+        let query =
+            Query::new(tree_sitter_html::language(), ATTR_KEYS_QUERY_STR).unwrap_or_else(|_| {
+                panic!("get_position_by_query invalid query {ATTR_KEYS_QUERY_STR}")
+            });
+        let attr_name_idx = query
+            .capture_index_for_name("attr_name")
+            .expect("attr_name capture missing");
+        let unfinished_tag_idx = query
+            .capture_index_for_name("unfinished_tag")
+            .expect("unfinished_tag capture missing");
+        AttrKeysQuery {
+            query,
+            attr_name_idx,
+            unfinished_tag_idx,
+        }
+    })
+}
+
+fn attr_values_query() -> &'static AttrValuesQuery {
+    ATTR_VALUES_QUERY.get_or_init(|| {
+        let query =
+            Query::new(tree_sitter_html::language(), ATTR_VALUES_QUERY_STR).unwrap_or_else(|_| {
+                panic!("get_position_by_query invalid query {ATTR_VALUES_QUERY_STR}")
+            });
+        let attr_name_idx = query
+            .capture_index_for_name("attr_name")
+            .expect("attr_name capture missing");
+        let open_quote_error_idx = query
+            .capture_index_for_name("open_quote_error")
+            .expect("open_quote_error capture missing");
+        let empty_attribute_idx = query
+            .capture_index_for_name("empty_attribute")
+            .expect("empty_attribute capture missing");
+        let error_char_idx = query
+            .capture_index_for_name("error_char")
+            .expect("error_char capture missing");
+        let non_empty_attribute_idx = query
+            .capture_index_for_name("non_empty_attribute")
+            .expect("non_empty_attribute capture missing");
+        AttrValuesQuery {
+            query,
+            attr_name_idx,
+            open_quote_error_idx,
+            empty_attribute_idx,
+            error_char_idx,
+            non_empty_attribute_idx,
+        }
+    })
+}
+
+fn node_text<'a>(node: Node<'a>, source: &'a str, key: &str) -> &'a str {
+    match node.utf8_text(source.as_bytes()) {
+        Ok(value) => value,
+        Err(_) => {
+            error!("query_props capture.node.utf8_text failed {key}");
+            ""
+        }
+    }
+}
+
+pub fn query_attr_keys_for_completion(
+    node: Node<'_>,
+    source: &str,
+    trigger_point: Point,
+) -> Option<Position> {
+    let cached = attr_keys_query();
+    let captures = QUERY_CURSOR.with(|cell| {
+        let mut cursor = cell.borrow_mut();
+        let mut captures = AttrKeyCaptures::default();
+
+        // Only consider the captures that are within the range based on the
+        // trigger point (cursor position)
+        for m in cursor.matches(&cached.query, node, source.as_bytes()) {
+            for capture in m.captures {
+                if capture.node.start_position() <= trigger_point {
+                    if capture.index == cached.attr_name_idx {
+                        captures.attr_name = Some(capture.node);
+                    } else if capture.index == cached.unfinished_tag_idx {
+                        captures.has_unfinished_tag = true;
+                    }
+                }
+            }
+        }
+
+        captures
+    });
+
+    let attr_name = captures.attr_name?;
+    if captures.has_unfinished_tag {
+        return None;
+    }
+
+    Some(Position::AttributeName(
+        node_text(attr_name, source, "attr_name").to_owned(),
+    ))
+}
+
+pub fn query_attr_values_for_completion(
+    node: Node<'_>,
+    source: &str,
+    trigger_point: Point,
+) -> Option<Position> {
+    let cached = attr_values_query();
+    let captures = QUERY_CURSOR.with(|cell| {
+        let mut cursor = cell.borrow_mut();
+        let mut captures = AttrValueCaptures::default();
+
+        // Only consider the captures that are within the range based on the
+        // trigger point (cursor position)
+        for m in cursor.matches(&cached.query, node, source.as_bytes()) {
+            for capture in m.captures {
+                if capture.node.start_position() <= trigger_point {
+                    if capture.index == cached.attr_name_idx {
+                        captures.attr_name = Some(capture.node);
+                    } else if capture.index == cached.open_quote_error_idx {
+                        captures.has_open_quote_error = true;
+                    } else if capture.index == cached.empty_attribute_idx {
+                        captures.has_empty_attribute = true;
+                    } else if capture.index == cached.error_char_idx {
+                        captures.error_char = Some(capture.node);
+                    } else if capture.index == cached.non_empty_attribute_idx {
+                        captures.non_empty_attribute_end = Some(capture.node.end_position());
+                    }
+                }
+            }
+        }
+
+        captures
+    });
+
+    let attr_name_node = captures.attr_name?;
+    let attr_name = node_text(attr_name_node, source, "attr_name");
 
     debug!("query_attr_values_for_completion attr_name {:?}", attr_name);
 
-    if props.contains_key("open_quote_error") || props.contains_key("empty_attribute") {
+    if captures.has_open_quote_error || captures.has_empty_attribute {
         return Some(Position::AttributeValue {
-            name: attr_name.value.to_owned(),
+            name: attr_name.to_owned(),
             value: "".to_string(),
         });
     }
 
-    if let Some(error_char) = props.get("error_char") {
-        if error_char.value == KEY_VALUE_SEPARATOR {
+    if let Some(error_char) = captures.error_char {
+        if node_text(error_char, source, "error_char") == KEY_VALUE_SEPARATOR {
             return None;
         }
-    };
+    }
 
-    if let Some(capture) = props.get("non_empty_attribute") {
-        if trigger_point >= capture.end_position {
+    if let Some(end_position) = captures.non_empty_attribute_end {
+        if trigger_point >= end_position {
             return None;
         }
     }
 
     Some(Position::AttributeValue {
-        name: attr_name.value.to_owned(),
+        name: attr_name.to_owned(),
         value: "".to_string(),
     })
 }
