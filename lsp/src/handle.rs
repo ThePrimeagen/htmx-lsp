@@ -63,11 +63,16 @@ pub enum HtmxResult {
 fn handle_didChange(noti: Notification) -> Option<HtmxResult> {
     let text_document_changes: TextDocumentChanges = serde_json::from_value(noti.params).ok()?;
     let uri = text_document_changes.text_document.uri;
-    let text = text_document_changes.content_changes[0].text.to_string();
 
     if text_document_changes.content_changes.len() > 1 {
         error!("more than one content change, please be wary");
     }
+
+    let text = text_document_changes
+        .content_changes
+        .into_iter()
+        .next()?
+        .text;
 
     TEXT_STORE
         .get()
